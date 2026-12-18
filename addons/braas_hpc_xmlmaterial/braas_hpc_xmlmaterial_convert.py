@@ -1,14 +1,14 @@
 #####################################################################################################################
 # Copyright(C) 2011-2025 IT4Innovations National Supercomputing Center, VSB - Technical University of Ostrava
 #
-# This program is free software : you can redistribute it and/or modify
+# This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
 # the Free Software Foundation, either version 3 of the License, or
 # (at your option) any later version.
 #
 # This program is distributed in the hope that it will be useful,
 # but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.See the
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
 # GNU General Public License for more details.
 #
 # You should have received a copy of the GNU General Public License
@@ -39,6 +39,9 @@ match, which keeps sockets with the same UI name apart (e.g. texture mapping "Sc
 
 import bpy
 import math
+import ntpath
+import posixpath
+import re
 import struct
 import xml.etree.ElementTree as ET
 from collections import defaultdict
@@ -61,13 +64,60 @@ WORLD_SHADER_NAME = "default_background"
 
 
 def report(message):
+    """Print a conversion warning to the console (replaced in tests to collect them)."""
     print(f"BRaaS-HPC-XMLMaterial: {message}")
+
+
+# Warnings about local file paths of the last export (shown by the export operators)
+path_warnings = []
+# Paths already reported on the console (the auto-export timer exports repeatedly)
+_reported_paths = set()
+
+# Windows path: drive letter ("C:\...", "C:/...") or UNC ("\\server\share")
+_WINDOWS_PATH_RE = re.compile(r'^(?:[A-Za-z]:[\\/]|\\\\)')
+
+
+def remote_texture_dir():
+    """Remote Texture Directory of the add-on preferences ('' when not set or not available)."""
+    try:
+        from . import braas_hpc_xmlmaterial_pref
+        value = braas_hpc_xmlmaterial_pref.preferences().remote_texture_dir
+    except (ImportError, KeyError, AttributeError):
+        return ""
+    value = str(value or "").strip().replace("\\", "/")
+    if not value:
+        return ""
+    return value.rstrip("/") or "/"
+
+
+def export_file_path(b_id, path, what):
+    """File path written to the XML for an image / IES file (CyclesPhi runs on Linux).
+
+    With a Remote Texture Directory: <directory>/<file name>. Otherwise the absolute
+    path of this computer; a Windows path is reported, it does not exist on the cluster.
+    """
+    path = blender_absolute_path(b_id, path)
+    if not path:
+        return path
+    directory = remote_texture_dir()
+    if directory:
+        # ntpath.basename splits at '/' and '\\' (Windows and POSIX paths)
+        return posixpath.join(directory, ntpath.basename(path))
+    if _WINDOWS_PATH_RE.match(path):
+        message = (f'{what} uses the local path "{path}", which does not exist on the cluster (Linux): '
+                   f'set "Remote Texture Directory" in the add-on preferences and copy the file there.')
+        path_warnings.append(message)
+        if path not in _reported_paths:
+            _reported_paths.add(path)
+            report(message)
+    return path
 
 #########################################################################################
 # Cycles node types
 
 
 class CyclesSocket:
+    """Socket of a Cycles node type: Cycles name, UI name, socket type and whether it can be linked."""
     __slots__ = ("name", "ui_name", "type", "linkable")
 
     def __init__(self, name, ui_name, socket_type, linkable=True):
@@ -78,6 +128,8 @@ class CyclesSocket:
 
 
 class CyclesNodeType:
+    """Cycles node type (NodeType) built from an entry of CYCLES_NODES."""
+
     def __init__(self, xml_type, class_name, inputs, outputs):
         self.xml_type = xml_type
         self.class_name = class_name
@@ -107,6 +159,7 @@ _node_types = {}
 
 
 def cycles_node_type(xml_type):
+    """Cached CyclesNodeType of an XML element name, None when CyclesPhi does not know it."""
     node_type = _node_types.get(xml_type)
     if node_type is None:
         entry = CYCLES_NODES.get(xml_type)
@@ -152,6 +205,7 @@ def convert_socket_type(b_socket):
 
 
 def fmt_float(value):
+    """Format a float like Cycles stores it (float32), with inf / nan spelled out."""
     value = float(value)
     if math.isinf(value):
         return "inf" if value > 0 else "-inf"
@@ -168,6 +222,7 @@ def is_scalar(value):
 
 
 def as_floats(value, size):
+    """Convert a scalar or a sequence to a list of exactly size floats (padded with zeros)."""
     if is_scalar(value):
         values = [float(value)] * size
     else:
@@ -198,6 +253,7 @@ class XMLWriter:
         self.output = None
 
     def unique_name(self, name):
+        """Make a node name unique within the graph, Blender style ("Name.001")."""
         if name not in self.names:
             self.names.add(name)
             return name
@@ -236,6 +292,7 @@ class XMLWriter:
         self.connections.append((from_socket, to_socket))
 
     def array(self, fmt, values, count, text):
+        """Inline text of an array socket, or its byte offset in the binary buffer (see class doc)."""
         if self.binary is None:
             return " ".join(text(v) for v in values)
         offset = len(self.binary)
@@ -244,6 +301,7 @@ class XMLWriter:
         return str(offset)
 
     def format_value(self, socket_type, value):
+        """Text of a socket value as read by node_xml_bin.cpp, None for unsupported socket types."""
         t = socket_type
         if t == "boolean":
             return "true" if value else "false"
@@ -288,6 +346,8 @@ class XMLWriter:
 
 
 class XMLNode:
+    """Cycles node of the exported graph with the socket values set on it."""
+
     def __init__(self, writer, node_type, name):
         self.writer = writer
         self.type = node_type
@@ -332,6 +392,7 @@ def validate_enum_value(value, num_values, default_value):
 
 
 def socket_by_identifier(sockets, identifier):
+    """Socket with the given identifier, None when there is none."""
     for socket in sockets:
         if socket.identifier == identifier:
             return socket
@@ -343,6 +404,7 @@ def socket_is_available(b_socket):
 
 
 def blender_absolute_path(b_id, path):
+    """Absolute path of a "//" relative Blender path (relative to the library of b_id, if any)."""
     return bpy.path.abspath(path, library=getattr(b_id, "library", None)) if path else path
 
 
@@ -352,6 +414,7 @@ VIEW_LAYER_ATTR_PREFIX = "\x01layer:"
 
 
 def blender_attribute_name_add_type(name, attr_type):
+    """Prefix an attribute name by its lookup type, like BlenderAttributeType in blender/util.h."""
     if attr_type == 'OBJECT':
         return OBJECT_ATTR_PREFIX + name
     if attr_type == 'INSTANCER':
@@ -415,6 +478,7 @@ def colorramp_to_array(ramp, size):
 
 
 def get_tex_mapping(xn, b_mapping):
+    """Copy the texture mapping settings of a texture node (get_tex_mapping() in shader.cpp)."""
     if b_mapping is None:
         return
     xn.set("tex_mapping.translation", b_mapping.translation)
@@ -441,10 +505,12 @@ def image_is_builtin(b_image):
 
 def image_user_file_path(b_image, b_image_user):
     filepath = b_image.filepath_from_user(image_user=b_image_user)
-    return blender_absolute_path(b_image, filepath)
+    return export_file_path(b_image, filepath, f'Image "{b_image.name}"')
 
 
 def set_image(xn, b_node, b_image, b_image_user, use_tiles):
+    """Image settings of an image / environment texture node. The file path of the image is
+    written to the XML (the reader loads images from files only), see export_file_path()."""
     xn.set("colorspace", b_image.colorspace_settings.name)
     xn.set("animated", is_image_animated(b_image, b_image_user))
     # IMAGE_ALPHA_NUM_TYPES = 5, IMAGE_ALPHA_AUTO = 4
@@ -765,7 +831,7 @@ def h_sky(tree, n, xn):
 
 def h_ies(tree, n, xn):
     if n.mode == 'EXTERNAL':
-        xn.set("filename", blender_absolute_path(tree, n.filepath))
+        xn.set("filename", export_file_path(tree, n.filepath, f'IES node "{n.name}"'))
     elif n.mode == 'INTERNAL':
         xn.set("ies", n.ies.as_string() if n.ies else "")
 
@@ -885,6 +951,7 @@ NODE_HANDLERS = {
 
 
 def mix_class(n):
+    """Cycles class of a Mix node, it depends on its data type and factor mode."""
     if n.data_type == 'VECTOR':
         return "MixVectorNode" if n.factor_mode == 'UNIFORM' else "MixVectorNonUniformNode"
     if n.data_type == 'RGBA':
@@ -893,6 +960,7 @@ def mix_class(n):
 
 
 def map_range_class(n):
+    """Cycles class of a Map Range node, it depends on its data type."""
     return "VectorMapRangeNode" if n.data_type == 'FLOAT_VECTOR' else "MapRangeNode"
 
 
@@ -1079,6 +1147,7 @@ def find_output_node(b_ntree):
 
 
 def internal_links(b_node):
+    """(from, to) socket pairs that pass through a muted node or a reroute."""
     links = [(link.from_socket, link.to_socket) for link in b_node.internal_links]
     if not links and b_node.bl_idname == "NodeReroute" and b_node.inputs and b_node.outputs:
         links = [(b_node.inputs[0], b_node.outputs[0])]
@@ -1246,6 +1315,7 @@ def shader_settings(writer, shader):
 
 
 def shader_name(shader):
+    """Name of the exported <shader> element."""
     if isinstance(shader, bpy.types.World):
         # sync_world() fills Scene::default_background.
         return WORLD_SHADER_NAME
@@ -1256,6 +1326,7 @@ def shader_name(shader):
 
 
 def xml_to_string(xml_root):
+    """Serialize the XML tree with indentation and an XML declaration."""
     ET.indent(xml_root, space="  ")
     text = ET.tostring(xml_root, encoding="unicode")
     # Control characters (attribute name prefixes) are not allowed raw in XML.
@@ -1266,6 +1337,7 @@ def xml_to_string(xml_root):
 
 
 def write_xml(writer, name, settings=None):
+    """Build the <shader> element from the collected nodes and connections and serialize it."""
     xml_root = ET.Element("shader", name=name)
 
     if settings is not None:
@@ -1294,6 +1366,7 @@ def export_shader(shader, node_tree, binary=None):
     binary: optional bytearray receiving the array data, see XMLWriter.
     """
     writer = XMLWriter(binary)
+    path_warnings.clear()
 
     # Export the whole shader even when the editor shows the inside of a node group.
     tree = getattr(shader, "node_tree", None) or node_tree
@@ -1311,6 +1384,7 @@ def export_shader(shader, node_tree, binary=None):
 def export_node(shader, node, binary=None):
     """Export a single node with its parameters and input values, without connections."""
     writer = XMLWriter(binary)
+    path_warnings.clear()
     tree = node.id_data
 
     if node.bl_idname in node_map.OUTPUT_NODE_IDNAMES:

@@ -1,14 +1,14 @@
 #####################################################################################################################
 # Copyright(C) 2011-2025 IT4Innovations National Supercomputing Center, VSB - Technical University of Ostrava
 #
-# This program is free software : you can redistribute it and/or modify
+# This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
 # the Free Software Foundation, either version 3 of the License, or
 # (at your option) any later version.
 #
 # This program is distributed in the hope that it will be useful,
 # but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.See the
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
 # GNU General Public License for more details.
 #
 # You should have received a copy of the GNU General Public License
@@ -41,11 +41,14 @@ SKIP_MACROS = {"OFFSETOF", "SIZEOF", "DEFINE"}
 
 
 def strip_comments(text):
+    """Remove C/C++ block and line comments."""
     text = re.sub(r'/\*.*?\*/', '', text, flags=re.S)
     return re.sub(r'//[^\n]*', '', text)
 
 
 def parse_sockets(body, macros):
+    """Parse the SOCKET_* macros of a NODE_DEFINE body (with *_DEFINE helper macros expanded)
+    into (inputs, outputs) lists."""
     for name, macro_body in macros.items():
         body = re.sub(r'\b' + name + r'\(\w+\)\s*;', macro_body, body)
 
@@ -65,6 +68,7 @@ def parse_sockets(body, macros):
 
 
 def main():
+    """Parse the CyclesPhi sources and write the socket table, see the module docstring."""
     if len(sys.argv) < 2:
         print(__doc__)
         return 1
